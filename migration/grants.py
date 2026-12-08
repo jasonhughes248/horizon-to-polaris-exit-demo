@@ -26,7 +26,9 @@ SCHEMA_PRIVS = {
 DATABASE_PRIVS = {"USAGE": ["NAMESPACE_LIST"]}
 TABLE_KINDS = {"TABLE", "ICEBERG_TABLE", "ICEBERG TABLE"}
 # Account-level objects with no catalog equivalent; reported, never mapped.
-NOT_APPLICABLE = {"WAREHOUSE", "EXTERNAL_VOLUME", "EXTERNAL VOLUME", "ACCOUNT", "ROLE", "INTEGRATION"}
+NOT_APPLICABLE = {"WAREHOUSE", "EXTERNAL_VOLUME", "EXTERNAL VOLUME", "ACCOUNT", "INTEGRATION"}
+ROLE_GRANT_REASON = ("role grant: Polaris roles don't nest (principal role -> catalog role is one level); "
+                     "the granted role's privileges are flattened into this role")
 
 
 def split_name(name: str) -> list[str]:
@@ -92,6 +94,8 @@ def normalize_future_grants(rows: list[dict]) -> list[dict]:
 def map_grant(grant: dict, database: str, schema: str, table: str) -> tuple[list[dict], str | None]:
     """One Snowflake grant -> (Polaris grant bodies, reason if unmapped)."""
     kind, priv = grant["granted_on"], grant["privilege"]
+    if kind == "ROLE":
+        return [], ROLE_GRANT_REASON
     if kind in NOT_APPLICABLE:
         return [], f"{kind} has no Polaris equivalent"
     if grant.get("future"):
@@ -135,14 +139,66 @@ def _key(g: dict) -> tuple:
     return (g["type"], tuple(g.get("namespace", [])), g.get("tableName", ""), g["privilege"])
 
 
+def granted_roles(grants: list[dict]) -> list[str]:
+    """Roles granted to a role: SHOW GRANTS TO ROLE lists them as USAGE on ROLE <name>."""
+    return [split_name(g["name"])[0] for g in grants if g["granted_on"] == "ROLE" and g["privilege"] == "USAGE"]
+
+
+def flatten_role_grants(role: str, by_role: dict[str, list[dict]]) -> list[dict]:
+    """A role's own grants plus every grant it inherits through granted roles.
+
+    by_role maps role -> its own normalized grants (direct + future). Inherited grants get
+    `via`: the chain of roles they came through, e.g. ['HORIZON_DEMO_READER']. Cycles and
+    diamonds are visited once.
+    """
+    out: list[dict] = [dict(g) for g in by_role.get(role, [])]
+    seen = {role}
+    queue = [(r, [r]) for r in granted_roles(by_role.get(role, []))]
+    while queue:
+        r, path = queue.pop(0)
+        if r in seen:
+            continue
+        seen.add(r)
+        own = by_role.get(r, [])
+        out += [{**g, "via": path} for g in own]
+        queue += [(child, path + [child]) for child in granted_roles(own)]
+    return out
+
+
 def map_role_grants(grants: list[dict], database: str, schema: str, table: str) -> dict:
-    """Grants for one role -> {'polaris': [...deduped, sorted], 'unmapped': [...]}"""
+    """Grants for one role -> {'polaris': [...deduped, sorted], 'unmapped': [...], 'flattened': [...]}
+
+    'flattened' lists the Polaris privileges that exist only because of an inherited grant
+    (the role hierarchy collapsed into one catalog role), with the role chain they came from.
+    """
     mapped: dict[tuple, dict] = {}
+    direct: set[tuple] = set()
+    via: dict[tuple, list[str]] = {}
     unmapped = []
     for g in grants:
         bodies, reason = map_grant(g, database, schema, table)
         for b in bodies:
             mapped[_key(b)] = b
+            if g.get("via"):
+                via.setdefault(_key(b), g["via"])
+            else:
+                direct.add(_key(b))
         if reason:
             unmapped.append({**g, "reason": reason})
-    return {"polaris": [mapped[k] for k in sorted(mapped)], "unmapped": unmapped}
+    flattened = [{**mapped[k], "via": via[k]} for k in sorted(via) if k not in direct]
+    return {"polaris": [mapped[k] for k in sorted(mapped)], "unmapped": unmapped, "flattened": flattened}
+
+
+def migration_report(mapping: dict) -> dict:
+    """Per-user counts of what the grant migration kept, flattened and lost (for exit_report.json)."""
+    out = {}
+    for key, m in mapping.items():
+        source = m.get("snowflake", [])
+        out[key] = {
+            "source_grants": len(source),
+            "source_grants_inherited": sum(1 for g in source if g.get("via")),
+            "target_privileges": len(m["polaris"]),
+            "flattened_privileges": len(m.get("flattened", [])),
+            "not_carried_over": sorted({u["reason"] for u in m["unmapped"]}),
+        }
+    return out

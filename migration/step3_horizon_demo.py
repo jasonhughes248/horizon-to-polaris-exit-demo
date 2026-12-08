@@ -42,7 +42,9 @@ def main() -> None:
         bad.append(f"writer summaries differ: Spark {spark_writers} vs Snowflake {sf_writers}")
 
     baseline = {"identity": identity, "fingerprint": spark_fp, "snowflake_fingerprint": snowflake_fp, "horizon_matrix": matrix,
-                "horizon_snowflake_matrix": sf_matrix, "writers": spark_writers}
+                "horizon_snowflake_matrix": sf_matrix, "writers": spark_writers,
+                # every data file any snapshot references: step 6 checks none had to be rewritten
+                "data_files": sorted(r[0] for r in s.sql(f"SELECT file_path FROM {table_ref('horizon_ro')}.all_files").collect())}
     write_state("baseline.json", baseline)
     print(f"\nbaseline: uuid {identity['table_uuid']}, {len(identity['snapshot_ids'])} snapshots, {spark_fp['row_count']} rows")
     if spark_fp != snowflake_fp:

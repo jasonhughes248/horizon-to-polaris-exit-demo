@@ -58,10 +58,17 @@ def test_step7_makes_linked_db_read_only_before_dropping():
     assert "ALLOWED_WRITE_OPERATIONS = NONE" in alter and drop.startswith("DROP DATABASE")
 
 
-def test_step7_grants_ro_select_only_and_none_nothing():
-    stmts = step7.grants_sql("DEMO", "EVENTS")
+def test_step7_grants_come_from_the_migrated_polaris_privileges():
+    polaris = {
+        "rw": [{"type": "catalog", "privilege": "NAMESPACE_LIST"}, {"type": "table", "privilege": "TABLE_WRITE_DATA"},
+               {"type": "table", "privilege": "TABLE_READ_DATA"}],
+        "ro": [{"type": "catalog", "privilege": "NAMESPACE_LIST"}, {"type": "table", "privilege": "TABLE_READ_DATA"}],
+        "none": [],
+    }
+    stmts = step7.grants_sql("DEMO", "EVENTS", polaris)
     ro = [s for s in stmts if s.endswith("HORIZON_DEMO_RO_ROLE")]
     assert any("GRANT SELECT ON TABLE" in s for s in ro)
     assert not any(w in s for s in ro for w in ("INSERT", "UPDATE", "DELETE"))
+    assert any("INSERT" in s for s in stmts if s.endswith("HORIZON_DEMO_RW_ROLE"))
     assert not any("HORIZON_DEMO_NONE_ROLE" in s for s in stmts)
     assert SNOWFLAKE_POLARIS  # tag constant importable

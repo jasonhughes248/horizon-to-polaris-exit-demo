@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # teardown.sh: remove everything this demo created.
 #
-#   ./cloud/teardown.sh            ECS service, cluster, task defs, SG, root secret, Polaris IAM roles
-#   ./cloud/teardown.sh --all      also Snowflake objects, Snowflake's IAM role, and the bucket
+#   ./cloud/teardown.sh            ECS service, cluster, task defs, SG, root secret, Polaris IAM roles,
+#                                  and (if DBX_PROFILE is set) the optional Databricks objects
+#   ./cloud/teardown.sh --all      also Snowflake objects, Snowflake's and Databricks' IAM roles, and the bucket
 #                                  (asks before deleting the bucket's contents)
 #
 # Only touches resources named horizon-to-polaris-exit* or HORIZON_EXIT_DEMO_* / DEMO_*.
@@ -68,10 +69,16 @@ delete_role() {
 delete_role "$NAME-polaris-task"
 delete_role "$NAME-polaris-exec"
 
+if [[ -n "${DBX_PROFILE:-}" ]]; then
+  log "Removing optional Databricks objects"
+  (cd "$ROOT_DIR" && python3 -m setup.teardown_dbx)
+fi
+
 if [[ "${1:-}" == "--all" ]]; then
   log "Dropping Snowflake demo objects"
   (cd "$ROOT_DIR" && python3 -m setup.teardown_snowflake)
   delete_role "${SNOWFLAKE_EXTVOL_ROLE_NAME:-horizon-to-polaris-exit-snowflake}"
+  delete_role "$NAME-databricks"  # optional Databricks storage credential role
   read -r -p "Delete s3://${S3_BUCKET} and ALL its contents? [y/N] " ANSWER
   if [[ "$ANSWER" == "y" ]]; then
     aws s3 rb "s3://${S3_BUCKET}" --force --region "$AWS_REGION"

@@ -20,11 +20,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 
 from migration.common import (
     DEMO_USERS, bucket_base, env, has_state, names, query_dicts, read_state, run_sql, snowflake_admin, table_identity, write_state,
 )
-from migration.grants import map_role_grants, normalize_future_grants, normalize_show_grants
+from migration.grants import flatten_role_grants, granted_roles, map_role_grants, normalize_future_grants, normalize_show_grants
 from migration.polaris_admin import PolarisAdmin
 
 
@@ -39,16 +40,22 @@ def recorded_grants() -> dict:
 
 
 def read_snowflake_grants(conn) -> dict:
+    """Per demo user: the role's own grants plus everything inherited through granted roles."""
     n = names()
     if cut_over() and has_state("step4_register.json"):
         print("  grants: using the Snowflake grants recorded before cutover (state/step4_register.json)")
         return recorded_grants()
     future = normalize_future_grants(query_dicts(conn, f"SHOW FUTURE GRANTS IN SCHEMA {n.database}.{n.schema}"))
-    out = {}
-    for key, u in DEMO_USERS.items():
-        direct = normalize_show_grants(query_dicts(conn, f"SHOW GRANTS TO ROLE {u['role']}"))
-        out[key] = direct + [g for g in future if g["grantee"] == u["role"]]
-    return out
+    by_role: dict[str, list[dict]] = {}
+    pending = [u["role"] for u in DEMO_USERS.values()]
+    while pending:  # walk the role hierarchy below the demo roles
+        role = pending.pop()
+        if role in by_role:
+            continue
+        direct = normalize_show_grants(query_dicts(conn, f"SHOW GRANTS TO ROLE {role}"))
+        by_role[role] = direct + [g for g in future if g["grantee"] == role]
+        pending += granted_roles(by_role[role])
+    return {key: flatten_role_grants(u["role"], by_role) for key, u in DEMO_USERS.items()}
 
 
 def freeze_and_locate(conn) -> str:
@@ -129,7 +136,10 @@ def apply_polaris(metadata_location: str, sf_grants: dict, force: bool = False) 
         principals[key] = creds
         admin.assign_principal_role(u["user"], role)
         mapping[key] = {"snowflake": sf_grants[key], **m}
-        print(f"  {u['user']}: {len(m['polaris'])} Polaris privileges, {len(m['unmapped'])} Snowflake grants not applicable")
+        print(f"  {u['user']}: {len(m['polaris'])} Polaris privileges ({len(m['flattened'])} flattened from inherited roles), "
+              f"{len(m['unmapped'])} Snowflake grants not carried over")
+        for f in m["flattened"]:
+            print(f"      flattened: {f['privilege']} on {f['type']} (from {' -> '.join(f['via'])})")
     write_state("polaris_principals.json", principals, secret=True)
     return {"identity": identity, "mapping": mapping, "principals": principals, "rotated": rotated}
 
@@ -144,6 +154,7 @@ def main(argv: list[str] = ()) -> None:  # run_all calls main() with no args
                          "to rebuild a restarted Polaris run: python -m migration.recover_polaris")
     conn = snowflake_admin()
     sf_grants = read_snowflake_grants(conn)
+    frozen_at = time.time()
     metadata_location = freeze_and_locate(conn)
     baseline = read_state("baseline.json")
     if metadata_location != baseline["identity"]["metadata_location"]:
@@ -151,7 +162,8 @@ def main(argv: list[str] = ()) -> None:  # run_all calls main() with no args
 
     result = apply_polaris(metadata_location, sf_grants, force=args.force)
     identity = result["identity"]
-    write_state("step4_register.json", {"metadata_location": metadata_location, "identity": identity, "grants": result["mapping"]})
+    write_state("step4_register.json", {"metadata_location": metadata_location, "identity": identity, "grants": result["mapping"],
+                                        "frozen_at": frozen_at, "registered_at": time.time()})
     write_state("last_committed.json", {"metadata_location": identity["metadata_location"] or metadata_location})
     diffs = {k: (baseline["identity"][k], identity[k]) for k in identity if identity[k] != baseline["identity"][k]}
     if diffs:

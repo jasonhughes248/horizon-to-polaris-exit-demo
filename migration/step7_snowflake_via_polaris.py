@@ -17,9 +17,9 @@ from __future__ import annotations
 import time
 
 from migration.common import (
-    FINGERPRINT_COLUMNS, SNOWFLAKE_HORIZON, SNOWFLAKE_POLARIS, SPARK_HORIZON, SPARK_POLARIS, DEMO_USERS, RestCatalog,
+    FINGERPRINT_COLUMNS, SNOWFLAKE_POLARIS, SPARK_POLARIS, DEMO_USERS, RestCatalog, expected_writers,
     fingerprint_sql, names, normalize_fingerprint, polaris_principals, polaris_uri, print_writer_summary, query_dicts,
-    read_state, run_sql, snowflake_admin, snowflake_as, tagged_rows_sql, write_state, writer_summary,
+    read_state, recorded_dbx_writes, run_sql, snowflake_admin, snowflake_as, tagged_rows_sql, write_state, writer_summary,
     writer_summary_sql,
 )
 from spark.sessions import add_polaris_catalogs, spark, table_ref
@@ -37,16 +37,29 @@ def drop_linked_db_sql() -> list[str]:
     ]
 
 
-def grants_sql(schema: str, table: str) -> list[str]:
+def grants_sql(schema: str, table: str, polaris: dict) -> list[str]:
+    """Snowflake grants on the linked database, derived from what step 4 granted each role in Polaris.
+
+    polaris: {user key: [Polaris grant bodies]} from state/step4_register.json. Polaris write ->
+    SELECT/INSERT/UPDATE/DELETE, read -> SELECT, any namespace or catalog privilege -> USAGE.
+    A role with nothing in Polaris gets nothing here.
+    """
     s, t = f'{LINKED_DB}."{schema}"', f'{LINKED_DB}."{schema}"."{table}"'
-    rw, ro = DEMO_USERS["rw"]["role"], DEMO_USERS["ro"]["role"]
-    return [
-        *[f"GRANT USAGE ON DATABASE {LINKED_DB} TO ROLE {r}" for r in (rw, ro)],
-        *[f"GRANT USAGE ON SCHEMA {s} TO ROLE {r}" for r in (rw, ro)],
-        f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t} TO ROLE {rw}",
-        f"GRANT SELECT ON TABLE {t} TO ROLE {ro}",
-        # HORIZON_DEMO_NONE_ROLE: nothing
-    ]
+    stmts = []
+    for key, bodies in polaris.items():
+        role, privs = DEMO_USERS[key]["role"], {b["privilege"] for b in bodies}
+        if not privs:
+            continue
+        stmts += [f"GRANT USAGE ON DATABASE {LINKED_DB} TO ROLE {role}", f"GRANT USAGE ON SCHEMA {s} TO ROLE {role}"]
+        if "TABLE_WRITE_DATA" in privs:
+            stmts.append(f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t} TO ROLE {role}")
+        elif "TABLE_READ_DATA" in privs:
+            stmts.append(f"GRANT SELECT ON TABLE {t} TO ROLE {role}")
+    return stmts
+
+
+def migrated_privileges() -> dict:
+    return {k: v["polaris"] for k, v in read_state("step4_register.json")["grants"].items()}
 
 
 def main() -> None:
@@ -91,7 +104,7 @@ def main() -> None:
             time.sleep(10)
     if not found:
         raise SystemExit(f"step 7 FAILED: Snowflake could not read {table}: {last_error}")
-    run_sql(conn, grants_sql(n.schema, n.table))
+    run_sql(conn, grants_sql(n.schema, n.table, migrated_privileges()))
     bad = []
 
     # The same three users, in Snowflake, after the exit.
@@ -116,8 +129,9 @@ def main() -> None:
     if spark_writers != sf_writers:
         bad.append(f"writer summaries differ: Spark {spark_writers} vs Snowflake {sf_writers}")
     baseline = read_state("baseline.json")
-    expected = {SNOWFLAKE_HORIZON: baseline["writers"][SNOWFLAKE_HORIZON], SNOWFLAKE_POLARIS: 10,
-                SPARK_HORIZON: baseline["writers"][SPARK_HORIZON], SPARK_POLARIS: 10}
+    # Pre-exit writers from the baseline, the two post-exit writers, and any Databricks rows step 8 wrote.
+    expected = expected_writers(baseline, {SNOWFLAKE_POLARIS: 10, SPARK_POLARIS: 10},
+                                recorded_dbx_writes("step8_dbx_polaris.json"))
     if spark_writers != expected:
         bad.append(f"rows by writer: expected {expected}, got {spark_writers}")
 
@@ -138,7 +152,7 @@ def main() -> None:
     if bad:
         raise SystemExit("step 7 FAILED:\n  " + "\n  ".join(bad))
     print(f"step 7 complete: Snowflake reads and writes {table} through Polaris; "
-          f"both engines see the same {spark_fp['row_count']} rows from all four writers")
+          f"both engines see the same {spark_fp['row_count']} rows from all {len(spark_writers)} writers")
 
 
 if __name__ == "__main__":

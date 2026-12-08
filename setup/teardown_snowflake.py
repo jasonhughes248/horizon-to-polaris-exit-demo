@@ -1,6 +1,6 @@
 """Drop every Snowflake object the demo created. Usage: python -m setup.teardown_snowflake"""
 
-from migration.common import DEMO_USERS, NETWORK_POLICY, names, run_sql, snowflake_admin
+from migration.common import DBX_FED_USER, DEMO_USERS, NETWORK_POLICY, READER_ROLE, names, run_sql, snowflake_admin
 
 # The linked database is writable; make it read-only first so dropping it can't reach Polaris.
 STEP7_OBJECTS = [
@@ -17,7 +17,9 @@ def main() -> None:
     conn = snowflake_admin()
     stmts = list(STEP7_OBJECTS)
     stmts += [f"DROP USER IF EXISTS {u['user']}" for u in DEMO_USERS.values()]
+    stmts += [f"DROP USER IF EXISTS {DBX_FED_USER}"]  # optional Databricks federation user
     stmts += [f"DROP ROLE IF EXISTS {u['role']}" for u in DEMO_USERS.values()]
+    stmts += [f"DROP ROLE IF EXISTS {READER_ROLE}"]
     stmts += [f"DROP USER IF EXISTS {u}" for u in LEGACY_USERS]
     stmts += [f"DROP ROLE IF EXISTS {r}" for r in LEGACY_ROLES]
     stmts += [

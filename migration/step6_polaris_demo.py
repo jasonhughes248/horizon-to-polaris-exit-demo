@@ -18,7 +18,7 @@ from __future__ import annotations
 from urllib.parse import urlparse
 
 from migration.common import (
-    SNOWFLAKE_HORIZON, SPARK_HORIZON, SPARK_POLARIS, WRITER_IDS, RestCatalog, aws_session, fingerprint_sql, names, normalize_fingerprint,
+    SPARK_POLARIS, WRITER_IDS, RestCatalog, aws_session, expected_writers, fingerprint_sql, names, normalize_fingerprint,
     print_writer_summary, read_state, table_identity, tagged_rows_sql, write_state, writer_summary, writer_summary_sql,
 )
 from spark.sessions import add_polaris_catalogs, spark, table_ref, write_once
@@ -64,9 +64,10 @@ def identity_problems(md: dict, baseline_identity: dict) -> list[str]:
     return bad
 
 
-def pre_exit_rows(t: str) -> str:
-    """Only the rows written before the exit; later steps (and reruns) add their own."""
-    return f"(SELECT * FROM {t} WHERE payload IN ('{SPARK_HORIZON}', '{SNOWFLAKE_HORIZON}')) pre_exit"
+def pre_exit_rows(t: str, writers: dict) -> str:
+    """Only the rows written before the exit (every writer in the baseline); later steps add their own."""
+    tags = ", ".join(f"'{w}'" for w in sorted(writers))
+    return f"(SELECT * FROM {t} WHERE payload IN ({tags})) pre_exit"
 
 
 def main() -> None:
@@ -79,7 +80,7 @@ def main() -> None:
     loaded = RestCatalog.polaris("ro").load_table(n.schema, n.table)
     identity = table_identity(loaded)
     bad += identity_problems(loaded["metadata"], baseline["identity"])
-    fp = normalize_fingerprint(s.sql(fingerprint_sql(pre_exit_rows(table_ref("polaris_ro")))).collect()[0])
+    fp = normalize_fingerprint(s.sql(fingerprint_sql(pre_exit_rows(table_ref("polaris_ro"), baseline["writers"]))).collect()[0])
     if fp != baseline["fingerprint"]:
         bad.append(f"pre-exit rows at head: {baseline['fingerprint']} -> {fp}")
     head = baseline["identity"]["current_snapshot_id"]
@@ -98,12 +99,16 @@ def main() -> None:
     missing = missing_files(files)
     if missing:
         bad.append(f"{len(missing)} of {len(files)} referenced files missing, e.g. {missing[:3]}")
+    # No data file was rewritten by the exit: every pre-exit data file is still referenced as-is.
+    rewritten = sorted(set(baseline.get("data_files", [])) - files)
+    if rewritten:
+        bad.append(f"{len(rewritten)} pre-exit data files are no longer referenced, e.g. {rewritten[:3]}")
 
     matrix = run_matrix(s, "polaris")
     print_matrix("Polaris access (Spark, same users after migration)", matrix)
     bad += mismatches(matrix)
     s.sql(f"REFRESH TABLE {table_ref('polaris_ro')}")
-    fp_after = normalize_fingerprint(s.sql(fingerprint_sql(pre_exit_rows(table_ref("polaris_ro")))).collect()[0])
+    fp_after = normalize_fingerprint(s.sql(fingerprint_sql(pre_exit_rows(table_ref("polaris_ro"), baseline["writers"]))).collect()[0])
     if fp_after != baseline["fingerprint"]:
         bad.append(f"pre-exit rows after write probe (must be net-zero): {fp_after}")
 
@@ -116,8 +121,7 @@ def main() -> None:
     s.sql(f"REFRESH TABLE {table_ref('polaris_ro')}")
     writers = writer_summary(s.sql(writer_summary_sql(table_ref("polaris_ro"))).collect())
     print_writer_summary("Rows by writer (read by Spark through Polaris)", writers)
-    for w, want in ((SPARK_HORIZON, baseline["writers"][SPARK_HORIZON]),
-                    (SNOWFLAKE_HORIZON, baseline["writers"][SNOWFLAKE_HORIZON]), (SPARK_POLARIS, 10)):
+    for w, want in expected_writers(baseline, {SPARK_POLARIS: 10}).items():
         if writers.get(w) != want:
             bad.append(f"'{w}' rows: expected {want}, got {writers.get(w)}")
 
@@ -128,7 +132,7 @@ def main() -> None:
     write_state("step6_polaris_demo.json", {
         "identity": identity, "fingerprint": fp, "first_snapshot_rows": first_count,
         "referenced_files": len(files), "missing_files": missing, "polaris_matrix": matrix,
-        "writers": writers,
+        "writers": writers, "pre_exit_data_files": len(baseline.get("data_files", [])), "data_files_rewritten": len(rewritten),
     })
     if bad:
         raise SystemExit("step 6 FAILED:\n  " + "\n  ".join(bad))

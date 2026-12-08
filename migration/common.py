@@ -28,11 +28,16 @@ DEMO_USERS = {
     "ro": {"user": "HORIZON_DEMO_RO", "role": "HORIZON_DEMO_RO_ROLE"},
     "none": {"user": "HORIZON_DEMO_NONE", "role": "HORIZON_DEMO_NONE_ROLE"},
 }
+# Holds the read grants and is granted to HORIZON_DEMO_RO_ROLE: a role hierarchy that step 4
+# must carry into Polaris, whose roles don't nest.
+READER_ROLE = "HORIZON_DEMO_READER"
 # Demo roles are granted to SYSADMIN, so ACCOUNTADMIN (the admin connection) can
 # inspect grants and drop the table that HORIZON_DEMO_RW_ROLE owns.
 ADMIN_ROLE = "ACCOUNTADMIN"
 NETWORK_POLICY = "HORIZON_EXIT_DEMO_SPARK_NP"
 PAT_NAME = "HORIZON_EXIT_DEMO_PAT"
+# Optional Databricks catalog federation logs in as this key-pair user (role HORIZON_DEMO_RW_ROLE).
+DBX_FED_USER = "HORIZON_DEMO_DBX_FED"
 
 
 def load_env() -> None:
@@ -302,6 +307,30 @@ SNOWFLAKE_HORIZON = "snowflake via horizon"  # step 2, ids 5001-5100
 SPARK_POLARIS = "spark via polaris"          # step 6, ids 6001-6010
 SNOWFLAKE_POLARIS = "snowflake via polaris"  # step 7, ids 7001-7010
 WRITER_IDS = {SNOWFLAKE_HORIZON: (5001, 100), SPARK_POLARIS: (6001, 10), SNOWFLAKE_POLARIS: (7001, 10)}
+# Optional Databricks writers (steps 2b and 8): one tag and id range per cluster access mode,
+# so the row counts show which modes could write. Horizon 8001-8210, Polaris 9001-9210.
+DBX_MODE_KEYS = ("uc-on", "uc-on-std", "uc-off")
+
+
+def dbx_writer(mode: str, catalog: str) -> tuple[str, int, int]:
+    """(payload tag, first id, row count) for Databricks compute in `mode` writing via `catalog`."""
+    base = {"horizon": 8001, "polaris": 9001}[catalog]
+    return f"databricks {mode} via {catalog}", base + 100 * DBX_MODE_KEYS.index(mode), 10
+
+
+def recorded_dbx_writes(state_name: str) -> dict:
+    """Rows each Databricks mode wrote in step 2b or 8 ({} if the step didn't run or nothing wrote)."""
+    if not has_state(state_name):
+        return {}
+    return dict(read_state(state_name).get("writers", {}))
+
+
+def expected_writers(baseline: dict, *after: dict) -> dict:
+    """Every pre-exit writer from the baseline, plus the writers added after the exit."""
+    out = dict(baseline["writers"])
+    for extra in after:
+        out.update(extra)
+    return out
 
 
 def writer_summary_sql(table_ref: str, quote: str = "") -> str:
